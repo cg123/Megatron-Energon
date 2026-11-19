@@ -388,6 +388,16 @@ class ShardInfosITarReader(ITarReader[int]):
     shard_count_cumsum: List[int]
     cached_offset_reader: CachedItarOffsetReader
 
+    def shard_paths(self, start: int, stop: int) -> Generator[EPath, None, None]:
+        """Yield physical shard paths covering a half-open sample range, without reading files."""
+        if not 0 <= start <= stop <= len(self):
+            raise IndexError(f"Invalid sample range: [{start}, {stop})")
+        index = bisect_right(self.shard_count_cumsum, start) - 1
+        while start < stop and index < len(self.shard_infos):
+            yield self.tar_filepaths[self.shard_tar_file_idxs[index]]
+            index += 1
+            start = self.shard_count_cumsum[index]
+
     def __init__(
         self,
         base_path: EPath,

@@ -84,3 +84,41 @@ dss://DATASET_NAME@VERSION/path/inside/dataset
 ```
 
 The dataset name and version are required. The path is resolved under `NVDATASET_CACHE_DIR`, so that environment variable must point to the local dataset cache root before loading DSS paths.
+
+## Shard lookahead callbacks
+
+For WebDatasets, pass `shard_prefetch` and `shard_prefetch_count` through
+`get_train_dataset` or the dataset factory. The callback runs inside each loading
+worker and receives `(paths, active_count)`: a tuple of unique physical tar paths
+and the number of currently active paths at its front. Remaining paths describe
+upcoming slices in consumption order. With parallel iterators, the exact
+interleaving of active slices is unspecified.
+
+```python
+def prefetch(paths, active_count):
+    scheduler.replace_requests(paths, required=paths[:active_count])
+
+# scheduler is supplied by your application; Energon performs no downloads.
+ds = get_train_dataset(
+    dataset_path,
+    batch_size=32,
+    worker_config=worker_config,
+    shuffle_buffer_size=100,
+    max_samples_per_sequence=None,
+    parallel_shard_iters=1,
+    shard_prefetch=prefetch,
+    shard_prefetch_count=8,
+)
+```
+
+The count includes active paths and must cover all parallel iterators. Plans are
+bounded to the current epoch. A new plan is published before reading a different
+active shard; an empty plan releases requests when iteration ends or closes.
+Keep the callback picklable for multiprocessing. Do not change any RNG state in
+the callback. Exceptions propagate, so storage failures need not be treated as
+invalid samples.
+
+Lookahead supports a single, unjoined WebDataset and sampling without replacement.
+It does not alter sample order or saved state. After restore, the callback receives
+a new plan reconstructed from the restored sampler. Downloads, retry policies,
+cache capacity, and pin lifetimes belong to the application's scheduler.

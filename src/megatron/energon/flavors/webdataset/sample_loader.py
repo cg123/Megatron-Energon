@@ -1,13 +1,14 @@
 # Copyright (c) 2025, NVIDIA CORPORATION.
 # SPDX-License-Identifier: BSD-3-Clause
 
-from typing import Any, Dict, Generator, Iterator, List, Optional, Sequence, Tuple, Union
+from typing import Any, Callable, Dict, Generator, Iterator, List, Optional, Sequence, Tuple, Union
 
 import torch
 
 from megatron.energon.edataclass import edataclass
+from megatron.energon.epathlib import EPath
 from megatron.energon.flavors.base_dataset import FlexState, SavableDataset
-from megatron.energon.flavors.webdataset.itar_reader import ITarReader
+from megatron.energon.flavors.webdataset.itar_reader import ITarReader, ShardInfosITarReader
 from megatron.energon.flavors.webdataset.structs import FilteredSample
 from megatron.energon.rng import WorkerRng
 from megatron.energon.worker import WorkerConfig
@@ -89,6 +90,8 @@ class WebdatasetSampleLoaderDataset(SavableDataset[RawSampleData]):
         worker_config: WorkerConfig,
         shuffle_over_epochs: Optional[int] = None,
         parallel_slice_iters: int = 1,
+        shard_prefetch: Optional[Callable[[Tuple[EPath, ...], int], None]] = None,
+        shard_prefetch_count: int = 8,
     ):
         """
         The webdataset loader. Iterates over the slice infos and yields the samples.
@@ -106,9 +109,23 @@ class WebdatasetSampleLoaderDataset(SavableDataset[RawSampleData]):
             parallel_slice_iters: If > 1, samples are randomly drawn from parallel slice iterators.
                 This will not impact performance, but increase randomness. If = 1, the slices are
                 iterated in order.
+            shard_prefetch: Optional worker-local callback receiving unique shard paths in priority
+                order and the number of active paths at the front. Called before reads when the
+                plan changes, and with an empty tuple on iterator close. Exceptions propagate.
+                The callback and its state are not checkpointed and must not change sampling RNGs.
+            shard_prefetch_count: Maximum unique paths in a plan, including active paths.
         """
         super().__init__(worker_config=worker_config)
 
+        if shard_prefetch is not None:
+            if shuffle_over_epochs == -1:
+                raise ValueError("Shard lookahead requires sampling without replacement")
+            if len(join_readers) != 1 or not isinstance(join_readers[0], ShardInfosITarReader):
+                raise ValueError("Shard lookahead requires a single WebDataset reader")
+            if shard_prefetch_count < parallel_slice_iters:
+                raise ValueError("shard_prefetch_count must cover all parallel slice iterators")
+        self.shard_prefetch = shard_prefetch
+        self.shard_prefetch_count = shard_prefetch_count
         self.join_readers = join_readers
         self.shuffle_over_epochs = shuffle_over_epochs
         self.parallel_slice_iters = parallel_slice_iters
@@ -301,8 +318,21 @@ class WebdatasetSampleLoaderDataset(SavableDataset[RawSampleData]):
         #             f"  - [{slice_offsets[slice_state.index]}, {slice_offsets[slice_state.index + 1]}] at {slice_state.current}"
         #         )
 
+        last_prefetch_key = None
         # Iterate over the slice iterators while there is an iterator left
         while torch.count_nonzero(active_slice_probs).item() > 0:
+            if self.shard_prefetch is not None:
+                reader = self.join_readers[0]
+                key = (
+                    self._pending_slices_offset,
+                    tuple(
+                        next(reader.shard_paths(s.current, s.current + 1)) if s else None
+                        for s in active_slices
+                    ),
+                )
+                if key != last_prefetch_key:
+                    self.shard_prefetch(*self._prefetch_plan())
+                    last_prefetch_key = key
             if self.shuffle_over_epochs is None:
                 # No shuffling, deterministic order, always the same
                 assert self.parallel_slice_iters == 1
@@ -402,6 +432,26 @@ class WebdatasetSampleLoaderDataset(SavableDataset[RawSampleData]):
         #     f"slice iters exhausted for {self.worker_config.rank}:{self.worker_config.rank_worker_id()} after {cnt} samples"
         # )
 
+    def _prefetch_plan(self) -> Tuple[Tuple[EPath, ...], int]:
+        assert self.slice_offsets is not None
+        reader = self.join_readers[0]
+        assert isinstance(reader, ShardInfosITarReader)
+        active = [s for s in self._active_slice_state if s is not None]
+        paths = dict.fromkeys(next(reader.shard_paths(s.current, s.current + 1)) for s in active)
+        active_count = len(paths)
+        ranges = ((s.current, self.slice_offsets[s.index + 1]) for s in active)
+        pending = (
+            (self.slice_offsets[i], self.slice_offsets[i + 1])
+            for i in reversed(self._pending_slice_indexes or ())
+        )
+        for sequence in (ranges, pending):
+            for start, stop in sequence:
+                for path in reader.shard_paths(start, stop):
+                    if len(paths) >= self.shard_prefetch_count:
+                        return tuple(paths), active_count
+                    paths[path] = None
+        return tuple(paths), active_count
+
     def len_worker(self, worker_idx: int | None = None) -> int:
         if worker_idx is None:
             self.worker_config.assert_worker()
@@ -436,7 +486,11 @@ class WebdatasetSampleLoaderDataset(SavableDataset[RawSampleData]):
         if len(self.slice_offsets) <= 1:
             return
 
-        yield from self._slices_iter()
+        try:
+            yield from self._slices_iter()
+        finally:
+            if self.shard_prefetch is not None:
+                self.shard_prefetch((), 0)
 
     def can_restore_sample(self) -> bool:
         return True

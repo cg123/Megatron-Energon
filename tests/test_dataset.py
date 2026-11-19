@@ -19,6 +19,7 @@ from collections import defaultdict
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Hashable, List, Tuple, Type, Union
+from unittest.mock import patch
 
 import numpy as np
 import torch
@@ -303,6 +304,131 @@ class TestDataset(unittest.TestCase):
             )
 
         return entries
+
+    def test_shard_lookahead_preserves_order_and_resume(self):
+        def observe(paths, active_count):
+            self.assertLessEqual(len(paths), 4)
+            self.assertEqual(len(paths), len(set(paths)))
+            self.assertLessEqual(active_count, len(paths))
+            for path in paths:
+                self.assertTrue(str(path).endswith(".tar"))
+                self.assertTrue(path.is_file())
+
+        for workers in (0, 2):
+            for rank in (0, 1):
+                with self.subTest(workers=workers, rank=rank):
+                    worker = WorkerConfig(rank=rank, world_size=2, num_workers=workers)
+
+                    def make(callback):
+                        return get_savable_loader(
+                            get_train_dataset(
+                                self.dataset_path,
+                                batch_size=2,
+                                worker_config=worker,
+                                parallel_shard_iters=2,
+                                max_samples_per_sequence=7,
+                                shuffle_buffer_size=5,
+                                shard_prefetch=callback,
+                                shard_prefetch_count=4,
+                            )
+                        )
+
+                    def take(iterator, count):
+                        return [
+                            (b.__key__, b.image.clone())
+                            for b in (next(iterator) for _ in range(count))
+                        ]
+
+                    def equal(left, right):
+                        self.assertEqual([x[0] for x in left], [x[0] for x in right])
+                        for a, b in zip(left, right):
+                            self.assertTrue(torch.equal(a[1], b[1]))
+
+                    plain = make(None)
+                    enabled = make(observe)
+                    restored = make(observe)
+                    pi, ei = iter(plain), iter(enabled)
+                    try:
+                        equal(take(pi, 7), take(ei, 7))
+                        state = enabled.save_state_rank()
+                        expected = take(ei, 30)
+                        equal(take(pi, 30), expected)
+                        restored.restore_state_rank(state)
+                        ri = iter(restored)
+                        try:
+                            equal(take(ri, 30), expected)
+                        finally:
+                            ri.close()
+                    finally:
+                        pi.close()
+                        ei.close()
+                        for loader in (plain, enabled, restored):
+                            iterator = getattr(loader, "_iterator", None)
+                            if iterator is not None:
+                                iterator._shutdown_workers()
+
+    def test_shard_lookahead_precedes_reads(self):
+        plans = []
+        opened = []
+        original_open = EPath.open
+
+        def observe(paths, active_count):
+            plans.append((paths, active_count))
+
+        def checked_open(path, *args, **kwargs):
+            if str(path).endswith(".tar"):
+                self.assertTrue(plans, "opened a tar before publishing its plan")
+                paths, active_count = plans[-1]
+                self.assertIn(path, paths[:active_count])
+                opened.append(path.name)
+            return original_open(path, *args, **kwargs)
+
+        def build(shuffle, count):
+            return get_dataset_from_config(
+                self.dataset_path,
+                training=True,
+                split_part="train",
+                worker_config=no_worker_config,
+                parallel_shard_iters=1,
+                shuffle_over_epochs=shuffle,
+                max_samples_per_sequence=None,
+                shard_prefetch=observe,
+                shard_prefetch_count=count,
+            ).build()
+
+        loader = get_savable_loader(build(None, 2))
+        with patch.object(EPath, "open", checked_open):
+            iterator = iter(loader)
+            try:
+                for _ in range(50):
+                    next(iterator)
+            finally:
+                iterator.close()
+        self.assertEqual(plans[0][1], 1)
+        self.assertEqual(set(opened), {"data-0.tar", "data-1.tar"})
+        self.assertEqual([p.name for p in plans[0][0]], opened)
+        for shuffle, count in ((-1, 2), (1, 0)):
+            with self.subTest(shuffle=shuffle, count=count), self.assertRaises(ValueError):
+                build(shuffle, count)
+
+    def test_shard_lookahead_failure_propagates(self):
+        def fail(paths, active_count):
+            if paths:
+                raise OSError("prefetch transport failure")
+
+        loader = get_savable_loader(
+            get_train_dataset(
+                self.dataset_path,
+                batch_size=1,
+                worker_config=no_worker_config,
+                parallel_shard_iters=1,
+                shard_prefetch=fail,
+                shuffle_buffer_size=None,
+                max_samples_per_sequence=None,
+            )
+        )
+        with self.assertRaisesRegex(Exception, "prefetch transport failure"):
+            next(iter(loader))
 
     def test_captioning_dataset(self):
         ds = get_dataset_from_config(

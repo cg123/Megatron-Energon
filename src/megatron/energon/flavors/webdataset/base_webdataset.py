@@ -79,6 +79,8 @@ class BaseWebdatasetFactory(
         subset: Optional[DatasetSubset] = None,
         split_config: Optional[str] = None,
         part_filter: Optional[Callable[[str], bool]] = None,
+        shard_prefetch: Optional[Callable[[tuple[EPath, ...], int], None]] = None,
+        shard_prefetch_count: int = 8,
     ):
         """
         Base factory for the webdataset sample loader.
@@ -100,6 +102,13 @@ class BaseWebdatasetFactory(
                     will be sequentially iterated).
             subset: If specified, the dataset will be subsetted.
             split_config: Config file to use for shard split definitions.
+            shard_prefetch: Optional worker-local shard lookahead callback. Receives a tuple of
+                unique physical shard paths and the number of active paths at its front. Future
+                paths follow in consumption order (parallel slices have no exact interleaving).
+                An empty plan releases the worker's requests. Not included in checkpoints.
+                Supports unjoined datasets and sampling without replacement only.
+            shard_prefetch_count: Maximum unique paths per plan, including active shards.
+                Must be at least parallel_shard_iters. No storage I/O is done by Energon itself.
             part_filter: (internal) Function for filtering tar files by dict keys
         """
         assert self.__sample_type__ is not None, f"Class {type(self)} must define __sample_type__"
@@ -119,6 +128,8 @@ class BaseWebdatasetFactory(
         self.max_samples_per_sequence = max_samples_per_sequence
         self.subset = subset
         self.part_filter = part_filter
+        self.shard_prefetch = shard_prefetch
+        self.shard_prefetch_count = shard_prefetch_count
 
     def __len__(self) -> int:
         return sum(shard.count for shard in self.shards)
@@ -159,6 +170,8 @@ class BaseWebdatasetFactory(
             worker_config=self.worker_config,
             shuffle_over_epochs=self.shuffle_over_epochs if self.training else None,
             parallel_slice_iters=parallel_shard_iters,
+            shard_prefetch=self.shard_prefetch,
+            shard_prefetch_count=self.shard_prefetch_count,
         )
         return MapDataset(
             dataset,
